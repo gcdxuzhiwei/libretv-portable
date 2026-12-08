@@ -31,35 +31,49 @@ async function getStatus(cookie) {
   return response.json();
 }
 
-async function sendStatus(req, res) {
-  let status = await getStatus(req.headers.cookie ?? '');
+async function ensureSession(cookie) {
+  const status = await getStatus(cookie);
+  if (status.verified) return { status, cookie };
+
+  const response = await fetch(new URL('/api/auth', upstream), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ password: process.env.PASSWORD }),
+    signal: AbortSignal.timeout(5000),
+  });
+  const setCookie = response.headers.getSetCookie().find(value => value.startsWith('ltv_session='));
+  await response.body?.cancel();
+  if (!response.ok || !setCookie) throw new Error(`Login returned ${response.status}`);
+  const cookies = cookie.split(';').map(value => value.trim())
+    .filter(value => value && !value.startsWith('ltv_session='));
+  cookies.push(setCookie.split(';', 1)[0]);
+  const authenticatedCookie = cookies.join('; ');
+  const verifiedStatus = await getStatus(authenticatedCookie);
+  if (!verifiedStatus.verified) throw new Error('LibreTV did not verify the new session');
+  return { status: verifiedStatus, cookie: authenticatedCookie, setCookie };
+}
+
+function sendStatus(res, { status, setCookie }) {
   const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' };
-  if (!status.verified) {
-    const response = await fetch(new URL('/api/auth', upstream), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ password: process.env.PASSWORD }),
-      signal: AbortSignal.timeout(5000),
-    });
-    const session = response.headers.getSetCookie().find(cookie => cookie.startsWith('ltv_session='));
-    await response.body?.cancel();
-    if (!response.ok || !session) throw new Error(`Login returned ${response.status}`);
-    status = await getStatus(session.split(';', 1)[0]);
-    if (!status.verified) throw new Error('LibreTV did not verify the new session');
-    headers['set-cookie'] = session;
-  }
+  if (setCookie) headers['set-cookie'] = setCookie;
   res.writeHead(200, headers).end(JSON.stringify(status));
 }
 
-function proxy(req, res) {
+function proxy(req, res, session) {
   const headers = proxyHeaders(req.headers);
+  if (session?.setCookie) headers.cookie = session.cookie;
   headers['x-forwarded-host'] = req.headers.host;
   headers['x-forwarded-proto'] = 'http';
   headers['x-forwarded-port'] = '8080';
   delete headers['x-forwarded-for'];
   delete headers['x-real-ip'];
   const outgoing = request(upstream, { path: req.url, method: req.method, headers }, incoming => {
-    res.writeHead(incoming.statusCode, proxyHeaders(incoming.headers));
+    const forwarded = proxyHeaders(incoming.headers);
+    if (session?.setCookie) {
+      forwarded['set-cookie'] = [...(forwarded['set-cookie'] ?? []), session.setCookie];
+      forwarded['cache-control'] = 'no-store';
+    }
+    res.writeHead(incoming.statusCode, forwarded);
     incoming.on('error', () => res.destroy());
     incoming.pipe(res);
   });
@@ -71,18 +85,24 @@ function proxy(req, res) {
   req.pipe(outgoing);
 }
 
-createServer((req, res) => {
+createServer(async (req, res) => {
   const { host, origin, 'sec-fetch-site': fetchSite } = req.headers;
   if (!localHosts.has(host) || fetchSite === 'cross-site' || (origin && origin !== `http://${host}`)) {
     sendError(res, 403);
     return;
   }
-  if (req.method === 'GET' && req.url.split('?', 1)[0] === '/api/status') {
-    sendStatus(req, res).catch(error => {
-      console.error(`LibreTV automatic login: ${error.message}`);
-      sendError(res, 502);
-    });
-    return;
+  const path = req.url.split('?', 1)[0];
+  const isStatus = req.method === 'GET' && path === '/api/status';
+  // The browser needs its cookie before page scripts can issue protected API requests.
+  const isDocument = req.method === 'GET' && !path.startsWith('/api/')
+    && (req.headers['sec-fetch-mode'] === 'navigate' || req.headers.accept?.includes('text/html'));
+  try {
+    const session = isStatus || isDocument ? await ensureSession(req.headers.cookie ?? '') : undefined;
+    if (res.destroyed) return;
+    if (isStatus) sendStatus(res, session);
+    else proxy(req, res, session);
+  } catch (error) {
+    console.error(`LibreTV automatic login: ${error.message}`);
+    if (!res.destroyed) sendError(res, 502);
   }
-  proxy(req, res);
 }).listen(8080, '127.0.0.1');
